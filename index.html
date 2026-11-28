@@ -1,0 +1,147 @@
+# app.py
+from __future__ import annotations
+
+import ipaddress
+from typing import Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="osint bench")
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+USER_AGENT = "osint-bench/0.1 (defensive lookup)"
+
+Field = Literal["username", "email", "domain"]
+
+
+class LookupRequest(BaseModel):
+    field: Field
+    query: str = Field(min_length=2, max_length=128)
+
+
+class LookupResponse(BaseModel):
+    count: int
+    github: list[dict]
+    reddit: list[dict]
+    hn: list[dict]
+    rdap: list[str]
+
+
+@app.get("/")
+def root() -> RedirectResponse:
+    return RedirectResponse(url="/static/index.html")
+
+
+async def lookup_github(client: httpx.AsyncClient, query: str) -> list[dict]:
+    res = await client.get(
+        "https://api.github.com/users/" + query,
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    if res.status_code == 404:
+        return []
+    if res.status_code != 200:
+        return []
+    data = res.json()
+    items = [
+        {"label": f"{data.get('login', query)} — {data.get('name') or 'sans nom'}", "url": data.get("html_url", "")},
+    ]
+    if data.get("blog"):
+        items.append({"label": f"blog: {data['blog']}", "url": data["blog"]})
+    return items
+
+
+async def lookup_reddit(client: httpx.AsyncClient, query: str) -> list[dict]:
+    res = await client.get(
+        "https://www.reddit.com/user/" + query + "/about.json",
+        headers={"User-Agent": USER_AGENT},
+    )
+    if res.status_code == 404:
+        return []
+    if res.status_code != 200:
+        return []
+    data = res.json().get("data", {})
+    return [
+        {
+            "label": f"u/{data.get('name', query)} — karma {data.get('total_karma', 0)} — créé {data.get('created_utc', 0)}",
+            "url": "https://www.reddit.com/user/" + query,
+        }
+    ]
+
+
+async def lookup_hn(client: httpx.AsyncClient, query: str) -> list[dict]:
+    res = await client.get(
+        "https://hn.algolia.com/api/v1/search?tags=author_" + query + "&hitsPerPage=5",
+        headers={"User-Agent": USER_AGENT},
+    )
+    if res.status_code != 200:
+        return []
+    hits = res.json().get("hits", [])
+    items: list[dict] = []
+    for hit in hits:
+        title = hit.get("title") or hit.get("story_title") or "commentaire"
+        url = hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
+        items.append({"label": title, "url": url})
+    return items
+
+
+async def lookup_rdap(client: httpx.AsyncClient, query: str) -> list[str]:
+    try:
+        ipaddress.ip_address(query)
+        url = "https://rdap.org/ip/" + query
+    except ValueError:
+        url = "https://rdap.org/domain/" + query
+    res = await client.get(url, headers={"User-Agent": USER_AGENT, "Accept": "application/rdap+json"})
+    if res.status_code != 200:
+        return []
+    data = res.json()
+    lines: list[str] = []
+    handle = data.get("handle")
+    if handle:
+        lines.append(f"handle: {handle}")
+    events = data.get("events", [])
+    for event in events[:4]:
+        action = event.get("eventAction", "?")
+        date = event.get("eventDate", "?")
+        lines.append(f"{action}: {date}")
+    nameservers = data.get("nameservers", [])
+    for ns in nameservers[:4]:
+        name = ns.get("ldhName")
+        if name:
+            lines.append(f"ns: {name}")
+    return lines
+
+
+@app.post("/api/lookup", response_model=LookupResponse)
+async def lookup(payload: LookupRequest) -> LookupResponse:
+    if payload.field != "username" and payload.field == "email":
+        raise HTTPException(status_code=400, detail="recherche email non implémentée — utilisez pseudonyme ou domaine")
+
+    query = payload.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="requête vide")
+
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        try:
+            import asyncio
+
+            github, reddit, hn = await asyncio.gather(
+                lookup_github(client, query),
+                lookup_reddit(client, query),
+                lookup_hn(client, query),
+                return_exceptions=False,
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"réseau: {exc.__class__.__name__}") from exc
+
+        rdap: list[str] = []
+        if payload.field == "domain":
+            rdap = await lookup_rdap(client, query)
+
+    count = len(github) + len(reddit) + len(hn) + len(rdap)
+    return LookupResponse(count=count, github=github, reddit=reddit, hn=hn, rdap=rdap)
