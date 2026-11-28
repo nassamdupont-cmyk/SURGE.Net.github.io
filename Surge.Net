@@ -1,6 +1,7 @@
-# app.py
+=# app.py
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 from typing import Literal
 
@@ -8,7 +9,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field as PydanticField
 
 app = FastAPI(title="osint bench")
 
@@ -17,12 +18,12 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 USER_AGENT = "osint-bench/0.1 (defensive lookup)"
 
-Field = Literal["username", "email", "domain"]
+LookupField = Literal["username", "email", "domain"]
 
 
 class LookupRequest(BaseModel):
-    field: Field
-    query: str = Field(min_length=2, max_length=128)
+    field: LookupField
+    query: str = PydanticField(min_length=2, max_length=128)
 
 
 class LookupResponse(BaseModel):
@@ -41,7 +42,7 @@ def root() -> RedirectResponse:
 async def lookup_github(client: httpx.AsyncClient, query: str) -> list[dict]:
     res = await client.get(
         "https://api.github.com/users/" + query,
-        headers={"Accept": "application/vnd.github+json"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
     )
     if res.status_code == 404:
         return []
@@ -49,7 +50,10 @@ async def lookup_github(client: httpx.AsyncClient, query: str) -> list[dict]:
         return []
     data = res.json()
     items = [
-        {"label": f"{data.get('login', query)} — {data.get('name') or 'sans nom'}", "url": data.get("html_url", "")},
+        {
+            "label": f"{data.get('login', query)} — {data.get('name') or 'sans nom'}",
+            "url": data.get("html_url", ""),
+        },
     ]
     if data.get("blog"):
         items.append({"label": f"blog: {data['blog']}", "url": data["blog"]})
@@ -104,44 +108,46 @@ async def lookup_rdap(client: httpx.AsyncClient, query: str) -> list[str]:
     handle = data.get("handle")
     if handle:
         lines.append(f"handle: {handle}")
-    events = data.get("events", [])
-    for event in events[:4]:
+    for event in data.get("events", [])[:4]:
         action = event.get("eventAction", "?")
         date = event.get("eventDate", "?")
         lines.append(f"{action}: {date}")
-    nameservers = data.get("nameservers", [])
-    for ns in nameservers[:4]:
+    for ns in data.get("nameservers", [])[:4]:
         name = ns.get("ldhName")
         if name:
             lines.append(f"ns: {name}")
     return lines
 
 
+async def safe(coro) -> list:
+    try:
+        return await coro
+    except httpx.HTTPError:
+        return []
+
+
 @app.post("/api/lookup", response_model=LookupResponse)
 async def lookup(payload: LookupRequest) -> LookupResponse:
-    if payload.field != "username" and payload.field == "email":
-        raise HTTPException(status_code=400, detail="recherche email non implémentée — utilisez pseudonyme ou domaine")
-
     query = payload.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="requête vide")
 
-    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-        try:
-            import asyncio
+    if payload.field == "email":
+        raise HTTPException(
+            status_code=400,
+            detail="recherche email non implémentée — utilisez pseudonyme ou domaine",
+        )
 
-            github, reddit, hn = await asyncio.gather(
-                lookup_github(client, query),
-                lookup_reddit(client, query),
-                lookup_hn(client, query),
-                return_exceptions=False,
-            )
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"réseau: {exc.__class__.__name__}") from exc
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        github, reddit, hn = await asyncio.gather(
+            safe(lookup_github(client, query)),
+            safe(lookup_reddit(client, query)),
+            safe(lookup_hn(client, query)),
+        )
 
         rdap: list[str] = []
         if payload.field == "domain":
-            rdap = await lookup_rdap(client, query)
+            rdap = await safe(lookup_rdap(client, query))
 
     count = len(github) + len(reddit) + len(hn) + len(rdap)
     return LookupResponse(count=count, github=github, reddit=reddit, hn=hn, rdap=rdap)
